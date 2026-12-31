@@ -1,10 +1,13 @@
 #!/bin/bash
 # Builds and tests YarBar, pushes the code to GitHub and uploads the .dmg to a DRAFT release.
 # Nobody else sees the draft until you publish it on GitHub. Needs git and gh (run: gh auth login).
+#   bash scripts/release.sh --tested   uploads the .dmg you already built and tried, without rebuilding
 #   bash scripts/release.sh            uses a public repository called yarbar
 #   bash scripts/release.sh my-name    uses another name
 set -euo pipefail
 cd "$(dirname "$0")/.."
+TESTED=0
+if [ "${1:-}" = "--tested" ]; then TESTED=1; shift; fi
 NAME="${1:-yarbar}"
 VERSION="$(tr -d '[:space:]' < VERSION)"
 TAG="v$VERSION"
@@ -17,12 +20,17 @@ LOGIN="$(gh api user --jq .login)"
 ID="$(gh api user --jq .id)"
 REPO="$LOGIN/$NAME"
 
-echo "== Building and testing"
-B="$(mktemp -d)"
-trap 'rm -rf "$B"' EXIT
-bash scripts/build-app.sh "$B"
-python3 tests/test_hook.py "$B/YarBar.app/Contents/MacOS/yarbar-hook"
-bash scripts/make-dmg.sh
+if [ "$TESTED" = 1 ]; then
+  echo "== Checking the .dmg you tested"
+  (cd dist && shasum -a 256 -c "YarBar-$VERSION.dmg.sha256")
+else
+  echo "== Building and testing"
+  B="$(mktemp -d)"
+  trap 'rm -rf "$B"' EXIT
+  bash scripts/build-app.sh "$B"
+  python3 tests/test_hook.py "$B/YarBar.app/Contents/MacOS/yarbar-hook"
+  bash scripts/make-dmg.sh
+fi
 
 echo
 echo "The code will be PUBLIC at https://github.com/$REPO"
