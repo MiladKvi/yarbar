@@ -1,0 +1,63 @@
+# Tests for the hook tool. Usage: python3 tests/test_hook.py PATH_TO_YARBAR_HOOK
+import json,subprocess as sp,os,time,shutil,glob,sys,tempfile
+T=tempfile.mkdtemp();D=T+'/data';os.makedirs(D)
+env=dict(os.environ,YARBAR_HOME=D,CLAUDE_CONFIG_DIR=T+'/cfg3',__CFBundleIdentifier='com.apple.Terminal');env.pop('CLAUDE_CODE_ENTRYPOINT',None)
+H=os.path.abspath(sys.argv[1])
+def ev(n,wait=True,env=env,**k):
+    e=dict(session_id='s1',cwd='/x/proj',hook_event_name=n,**k)
+    p=sp.Popen([H,'event'],stdin=sp.PIPE,stdout=sp.PIPE,env=env);p.stdin.write(json.dumps(e).encode());p.stdin.close()
+    if wait: p.wait(8);return p.stdout.read().decode()
+    time.sleep(.4);return p
+S=lambda:json.load(open(D+'/sessions/s1.json'))
+R=lambda:sorted((json.load(open(f)) for f in glob.glob(D+'/requests/*.json')),key=lambda r:r['created'])
+def ans(r,c): open(D+'/requests/'+r['id']+'.answer','w').write(c)
+def fin(p): p.wait(5);return p.stdout.read().decode()
+failed=[]
+def ok(n,c):
+    print('ok  ' if c else 'FAIL',n)
+    if not c: failed.append(n)
+bash=dict(tool_name='Bash',tool_input={'command':'npm test\nls'},permission_suggestions=[{'type':'addRules','rules':[{'toolName':'Bash','ruleContent':'npm test:*'}],'behavior':'allow','destination':'localSettings'}])
+ev('SessionStart',source='startup');ev('UserPromptSubmit',prompt='SECRET')
+t=time.time();o=ev('PermissionRequest',**bash);ok('no app: returns at once, silent',o=='' and time.time()-t<1 and S()['phase']=='needsYou' and not R())
+json.dump({'pid':os.getpid(),'answers':True},open(D+'/app.json','w'))
+ev('PostToolUse',**bash)
+p=ev('PermissionRequest',False,**bash);r=R()[0];ok('buttons',[c['label'] for c in r['choices']]==['Allow','Always: npm test:*','Deny'] and r['detail']=='npm test ⏎ ls')
+ans(r,'allow');o=json.loads(fin(p));ok('allow',o['hookSpecificOutput']['decision']=={'behavior':'allow'} and S()['phase']=='working' and not os.listdir(D+'/requests'))
+p=ev('PermissionRequest',False,**bash);ans(R()[0],'always');d=json.loads(fin(p))['hookSpecificOutput']['decision'];ok('always',d['updatedPermissions']==bash['permission_suggestions'])
+p=ev('PermissionRequest',False,**bash);ans(R()[0],'deny');d=json.loads(fin(p))['hookSpecificOutput']['decision'];ok('deny',d['behavior']=='deny')
+p=ev('PermissionRequest',False,**bash);ans(R()[0],'junk');ok('junk answer: no decision',fin(p)=='')
+p=ev('PermissionRequest',False,**bash);b2=dict(tool_name='Edit',tool_input={'file_path':'/a/b.txt'});q=ev('PermissionRequest',False,**b2)
+ev('PostToolUse',**bash);ok('1st answered in terminal; 2nd still open',fin(p)=='' and q.poll() is None and S()['phase']=='needsYou' and len(R())==1)
+ev('Interrupt');ok('interrupt closes rest',fin(q)=='' and S()['phase']=='ready')
+p=ev('PermissionRequest',False,**bash);ev('PreToolUse',**b2);ok('parallel PreToolUse keeps it',p.poll() is None and S()['phase']=='needsYou')
+time.sleep(3);ev('PreToolUse',**b2);ok('later PreToolUse closes it',fin(p)=='' and S()['phase']=='working')
+qn=dict(tool_name='AskUserQuestion',tool_input={'questions':[{'question':'Which?','header':'h','options':[{'label':'A','description':''},{'label':'B','description':''}],'multiSelect':False}]})
+p=ev('PermissionRequest',False,**qn);ans(R()[0],'option-1');d=json.loads(fin(p))['hookSpecificOutput']['decision'];ok('question',d['updatedInput']['answers']=={'Which?':'B'} and d['updatedInput']['questions']==qn['tool_input']['questions'])
+ok('plan: silent at once',ev('PermissionRequest',tool_name='ExitPlanMode',tool_input={'plan':'x'})=='')
+ok('long command: silent at once',ev('PermissionRequest',tool_name='Bash',tool_input={'command':'x'*3000})=='')
+ok('sdk: not held',ev('PermissionRequest',env=dict(env,CLAUDE_CODE_ENTRYPOINT='sdk-cli'),**bash)=='')
+p=ev('PermissionRequest',False,**bash);p.kill();p.wait();ev('PreToolUse',**b2);ok('killed hook leaves nothing',not R() and S()['phase']=='working')
+tr=T+'/tr2.jsonl';L=lambda i,a,c,o:json.dumps({'message':{'id':i,'usage':{'input_tokens':a,'cache_creation_input_tokens':10,'cache_read_input_tokens':c,'output_tokens':o}}})+'\n'
+open(tr,'w').write(L('m1',5,0,1)+L('m1',5,0,20)+L('m2',5,100,7)[:-9]);cw={'context_window_size':1000}
+ev('PostToolUse',transcript_path=tr,context_window=cw,**b2);ok('tokens deduped, half line skipped',S()['usage']=={'input':15,'cached':0,'output':20})
+open(tr,'w').write(L('m1',5,0,1)+L('m1',5,0,20)+L('m2',5,100,7)+L('m2',5,100,9));ev('Stop',transcript_path=tr,context_window=cw);ok('tokens incremental',S()['usage']=={'input':30,'cached':100,'output':29} and S()['contextPercent']==12)
+st=lambda e:sp.run([H,'status'],input=json.dumps(e).encode(),env=env,stdout=-1).stdout.decode().strip()
+line=st({'session_id':'s1','model':{'display_name':'Opus'},'context_window':{'used_percentage':42.4},'rate_limits':{'five_hour':{'used_percentage':23.5,'resets_at':1}}})
+ok('status line',line=='Opus · context 42% · 5h 24%' and S()['contextPercent']==42 and json.load(open(D+'/limits.json'))['fiveHour']==23.5)
+ok('no prompt stored',sp.run(['grep','-rq','SECRET',D]).returncode==1)
+C=T+'/cfg3/settings.json';inst=lambda a:sp.run([H,a,H],env=env)
+inst('install');d=json.load(open(C));ok('fresh install',len(d['hooks'])==11 and 'status' in d['statusLine']['command'] and d['hooks']['PermissionRequest'][0]['hooks'][0]['timeout']==600)
+ok('check: installed',sp.run([H,'check',H],env=env).returncode==0)
+ok('check: other location',sp.run([H,'check','/x/yarbar-hook'],env=env).returncode==1)
+o=sp.run(['sh','-c',d['statusLine']['command']],input=b'{"model":{"display_name":"X"}}',env=env,stdout=-1).stdout;ok('command runs',o==b'X\n')
+inst('uninstall');ok('uninstall',json.load(open(C))=={})
+u={'statusLine':{'type':'command','command':'mine'},'hooks':{'Stop':[{'hooks':[{'type':'command','command':'say'}]}]}};json.dump(u,open(C,'w'));inst('install');ok('user status line kept',json.load(open(C))['statusLine']==u['statusLine']);time.sleep(1);inst('uninstall');ok('restored',json.load(open(C))==u)
+
+fake=T+'/claude'
+def usage(body):
+    open(fake,'w').write('#!/bin/sh\n'+body);os.chmod(fake,0o755);open(D+'/claude-path','w').write(fake)
+    sp.run([H,'usage'],env=env,stdout=sp.DEVNULL);return json.load(open(D+'/limits.json'))
+l=usage('echo "Current session: 23% used";echo "Current week (all models): 41% used"');ok('plan limits',(l['fiveHour'],l['sevenDay'])==(23,41))
+ok('plan limits kept after a failure',usage('exit 1')['fiveHour']==23)
+shutil.rmtree(T)
+print('FAILED: '+', '.join(failed) if failed else 'All tests passed');sys.exit(bool(failed))
